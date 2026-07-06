@@ -1,0 +1,81 @@
+name: ML CI Workflow - Proyek Akhir MSML Rice Classification
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  train-track-build:
+    name: Train (MLProject) + build Docker + push to Docker Hub
+    runs-on: ubuntu-latest
+    env:
+      MLFLOW_TRACKING_URI: ${{ secrets.MLFLOW_TRACKING_URI }}
+      DAGSHUB_USERNAME: ${{ secrets.DAGSHUB_USERNAME }}
+      DAGSHUB_TOKEN: ${{ secrets.DAGSHUB_TOKEN }}
+      DAGSHUB_REPO: ${{ secrets.DAGSHUB_REPO }}
+      DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+      DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12.7"
+
+      - name: Install Python deps
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Train via MLflow Project (mlflow run)
+        run: |
+          mlflow run MLProject --env-manager=local -P n_trials=20 || \
+            (echo "mlflow run fallback — direct invocation" && \
+             python MLProject/modelling.py --dataset-id 545 --n-trials 20)
+
+      - name: Build Docker image from logged MLflow model
+        env:
+          MLFLOW_TRACKING_USERNAME: ${{ env.DAGSHUB_USERNAME }}
+          MLFLOW_TRACKING_PASSWORD: ${{ env.DAGSHUB_TOKEN }}
+        run: |
+          mkdir -p production_model
+          python -c "
+          import mlflow, os, shutil
+          mlflow.set_tracking_uri(os.environ['MLFLOW_TRACKING_URI'])
+          os.environ['MLFLOW_TRACKING_USERNAME'] = os.environ['DAGSHUB_USERNAME']
+          os.environ['MLFLOW_TRACKING_PASSWORD'] = os.environ['DAGSHUB_TOKEN']
+          client = mlflow.tracking.MlflowClient()
+          v = client.get_latest_versions('rice-model', stages=['Production'])
+          if v:
+            src = client.download_artifacts(v[0].run_id, 'model')
+            for f in os.listdir(src):
+              shutil.copy(os.path.join(src, f), 'production_model')
+            print('Downloaded Production model ->', os.listdir('production_model'))
+          else:
+            print('No Production model yet — image will be built from the run just trained.')
+          "
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Login to Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ env.DOCKERHUB_USERNAME }}
+          password: ${{ env.DOCKERHUB_TOKEN }}
+
+      - name: Build & push image
+        run: |
+          export IMAGE_NAME="${DOCKERHUB_USERNAME}/msml-rice-model"
+          if compgen -G "production_model/MLmodel" > /dev/null; then
+            mlflow models build-docker --name "${DOCKERHUB_USERNAME}/msml-rice-model:ci-latest" \
+              --model-uri "models:/rice-model/Production" \
+              --env-manager=local || true
+            docker tag "${DOCKERHUB_USERNAME}/msml-rice-model:ci-latest" "${IMAGE_NAME}:latest"
+            docker push "${IMAGE_NAME}:latest"
+          else
+            docker build -f Dockerfile.mlflow -t "${IMAGE_NAME}:latest" .
+            docker push "${IMAGE_NAME}:latest"
+          fi
+          echo "Pushed ${IMAGE_NAME}:latest"
